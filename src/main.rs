@@ -44,6 +44,7 @@ use frog::settings::{
     self, CHECK_INTERVAL_RANGE, NotificationDetail, PAGE_SIZE_RANGE, ReadOnOpen, Settings,
     StartupView, Theme,
 };
+use frog::status::{Level, Status};
 
 use backend::Message;
 use frog::store::{ListOrder, SortKey, StorageView, ThreadFilter};
@@ -833,7 +834,7 @@ struct App {
     /// Whether the list of labels under the label box is showing.
     label_list_open: bool,
     /// IMAP commands issued this session, newest last.
-    status: Option<String>,
+    status: Status,
 }
 
 impl App {
@@ -985,7 +986,7 @@ impl App {
             read_timer: None,
             label_input: String::new(),
             label_list_open: false,
-            status: None,
+            status: Status::new(),
         };
         // Environment variables take precedence over a remembered password.
         let auto_signin = creds.is_none() && auto_login.is_some();
@@ -1080,7 +1081,6 @@ impl App {
             Event::Reconnecting => self.reconnecting = true,
             Event::Reconnected => {
                 self.reconnecting = false;
-                self.status = None;
             }
             Event::LoadStarted { total } => self.loading = Some((self.cached_count, total)),
             Event::LoadFinished => {
@@ -1337,7 +1337,7 @@ impl App {
                 self.pending_changes = 0;
                 self.pending_threads.clear();
                 self.view_stale = true;
-                self.status = Some(e);
+                self.notice(Level::Error, e);
             }
             Event::Crashed(why) => {
                 self.checking = false;
@@ -1420,10 +1420,12 @@ impl App {
     fn apply_read_state(&mut self, seen: bool) {
         let thrids = self.target_thrids();
         if thrids.is_empty() {
-            self.status = Some("Select a message or check some boxes first.".into());
+            self.notice(
+                Level::Warning,
+                "Select a message or check some boxes first.",
+            );
             return;
         }
-        self.status = None;
         self.set_read_state(thrids, seen);
     }
 
@@ -1525,7 +1527,7 @@ impl App {
         });
         if copy {
             ui.ctx().copy_text(self.search.trim().to_string());
-            self.status = Some("Copied the search to the clipboard.".to_string());
+            self.notice(Level::Success, "Copied the search to the clipboard.");
         }
         for warning in &parsed.warnings {
             ui.weak(format!("Ignored: {warning}"));
@@ -1651,7 +1653,7 @@ impl App {
         }
         while let Ok(code) = self.copy_rx.try_recv() {
             ctx.copy_text(code);
-            self.status = Some("Copied the code to the clipboard.".to_string());
+            self.notice(Level::Success, "Copied the code to the clipboard.");
         }
     }
 
@@ -1978,16 +1980,59 @@ impl App {
 
     /// Tells the user when the cache is slow to open. On Windows that's often Defender scanning
     /// the file, which can take a minute or more, so the wait is explained rather than left.
+    /// The bottom bar: the message that's showing. An error has a × to dismiss it. Hovering the
+    /// bar lists every message that's showing.
+    fn message_line(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        self.status.expire(now);
+        // Draw again when the next notice runs out, so it clears on time.
+        if let Some(at) = self.status.next_expiry() {
+            ui.ctx()
+                .request_repaint_after(at.saturating_duration_since(now));
+        }
+        let mut dismiss = None;
+        ui.horizontal(|ui| {
+            let Some(shown) = self.status.current() else {
+                return;
+            };
+            let label = ui.colored_label(
+                level_colour(ui, shown.level),
+                format!("{}{}", shown.level.prefix(), shown.text),
+            );
+            label.on_hover_ui(|ui| {
+                for message in self.status.all() {
+                    ui.colored_label(
+                        level_colour(ui, message.level),
+                        format!("{}{}", message.level.prefix(), message.text),
+                    );
+                }
+            });
+            if let Some(id) = shown.dismiss
+                && ui.small_button("×").on_hover_text("Dismiss").clicked()
+            {
+                dismiss = Some(id);
+            }
+        });
+        if let Some(id) = dismiss {
+            self.status.dismiss(id);
+        }
+    }
+
+    /// Shows a message in the status bar, and writes it to the log.
+    fn notice(&mut self, level: Level, text: impl Into<String>) {
+        self.status.notify(Instant::now(), level, text);
+    }
+
     fn watch_cache_open(&mut self) {
         let Some(since) = self.cache_opening else {
             return;
         };
         if since.elapsed() >= CACHE_SLOW_AFTER && !self.cache_slow_noted {
             self.cache_slow_noted = true;
-            self.status = Some(
+            self.notice(
+                Level::Warning,
                 "Still opening the mail cache. An antivirus scan, such as Windows Defender, can \
-                 slow this down. The list fills in when it's done."
-                    .into(),
+                 slow this down. The list fills in when it's done.",
             );
         }
         // Keep the window looking while the cache is open, so the note appears on time.
@@ -2081,7 +2126,10 @@ impl App {
     fn apply(&mut self, action: LabelAction, labels: Vec<String>) {
         let thrids = self.target_thrids();
         if thrids.is_empty() {
-            self.status = Some("Select a message or check some boxes first.".into());
+            self.notice(
+                Level::Warning,
+                "Select a message or check some boxes first.",
+            );
             return;
         }
         self.apply_to(thrids, action, labels);
@@ -2089,7 +2137,6 @@ impl App {
 
     /// Applies a label change to the given threads.
     fn apply_to(&mut self, thrids: Vec<u64>, action: LabelAction, labels: Vec<String>) {
-        self.status = None;
         // Rows that leave this list are removed now, rather than when the server confirms.
         let leaves_list = action == LabelAction::Remove
             && matches!(&self.thread_filter(), ThreadFilter::Label(l) if labels.contains(l));
@@ -2138,7 +2185,7 @@ impl App {
             return;
         };
         if let Err(e) = self.settings.save_to(&path) {
-            self.status = Some(format!("Could not save settings: {e}"));
+            self.notice(Level::Error, format!("Could not save settings: {e}"));
         }
     }
 
@@ -2151,7 +2198,7 @@ impl App {
             credentials::forget_password(user)
         };
         if let Err(e) = result {
-            self.status = Some(e);
+            self.notice(Level::Error, e);
         }
         self.save_settings();
     }
@@ -2172,10 +2219,17 @@ impl App {
         let cleared = self.body_clear.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = cleared {
             self.body_clear = None;
-            self.status = Some(match result {
-                Ok(removed) => format!("Cleared {removed} cached message bodies."),
-                Err(e) => format!("Could not clear the cached bodies: {e}"),
-            });
+            let (level, text) = match result {
+                Ok(removed) => (
+                    Level::Success,
+                    format!("Cleared {removed} cached message bodies."),
+                ),
+                Err(e) => (
+                    Level::Error,
+                    format!("Could not clear the cached bodies: {e}"),
+                ),
+            };
+            self.notice(level, text);
         }
         if matches!(self.cache_check, CacheCheck::Running(_)) {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -2367,7 +2421,9 @@ impl App {
             && ui.button("Forget saved password").clicked()
         {
             forget = true;
-            self.status = credentials::forget_password(&email).err();
+            if let Err(e) = credentials::forget_password(&email) {
+                self.notice(Level::Error, e);
+            }
         }
         ui.add_space(8.0);
         ui.label("Updates");
@@ -2761,7 +2817,7 @@ impl App {
     /// since the crashed worker didn't close it cleanly.
     fn restart_worker(&mut self) {
         let Some((user, password)) = self.credentials.clone() else {
-            self.status = Some("Sign in again to restart.".into());
+            self.notice(Level::Warning, "Sign in again to restart.");
             return;
         };
         self.crashed = None;
@@ -3243,9 +3299,6 @@ impl App {
             ui.separator();
             self.action_buttons(ui);
         });
-        if let Some(status) = &self.status {
-            ui.colored_label(egui::Color32::LIGHT_RED, status);
-        }
     }
 
     /// The actions on checked threads. With none checked they're shown, but disabled, so it's
@@ -3618,7 +3671,7 @@ impl App {
             })
             .collect();
         let Some(dir) = export::downloads_dir() else {
-            self.status = Some("No Downloads folder was found to save into.".into());
+            self.notice(Level::Error, "No Downloads folder was found to save into.");
             return;
         };
         let subject = items.first().map_or("", |i| i.subject);
@@ -3627,10 +3680,11 @@ impl App {
         } else {
             export::write_text(&dir, subject, &items)
         };
-        self.status = Some(match result {
-            Ok(path) => format!("Saved to {}", path.display()),
-            Err(e) => format!("Could not save: {e}"),
-        });
+        let (level, text) = match result {
+            Ok(path) => (Level::Success, format!("Saved to {}", path.display())),
+            Err(e) => (Level::Error, format!("Could not save: {e}")),
+        };
+        self.notice(level, text);
     }
 
     /// The reader: every message of the open conversation, newest first.
@@ -3677,7 +3731,7 @@ impl App {
                 for code in &codes {
                     if ui.button(format!("Copy {code}")).clicked() {
                         ui.ctx().copy_text(code.clone());
-                        self.status = Some("Copied the code to the clipboard.".to_string());
+                        self.notice(Level::Success, "Copied the code to the clipboard.");
                     }
                 }
             });
@@ -3994,11 +4048,11 @@ impl App {
     /// Saves one attachment to a file the user chooses. The dialog starts in Downloads.
     fn save_attachment(&mut self, uid: u32, index: usize) {
         let Some(raw) = self.thread_msgs.get(&uid).and_then(|m| m.body.as_deref()) else {
-            self.status = Some("The message isn't loaded yet.".into());
+            self.notice(Level::Warning, "The message isn't loaded yet.");
             return;
         };
         let Some(bytes) = attachments::contents(raw, index) else {
-            self.status = Some("Could not read that attachment.".into());
+            self.notice(Level::Error, "Could not read that attachment.");
             return;
         };
         let name = self
@@ -4016,17 +4070,21 @@ impl App {
         let Some(path) = dialog.save_file() else {
             return;
         };
-        self.status = Some(match export::write_private_file(&path, &bytes) {
-            Ok(()) => format!("Saved {}", path.display()),
-            Err(e) => format!("Could not save {}: {e}", path.display()),
-        });
+        let (level, text) = match export::write_private_file(&path, &bytes) {
+            Ok(()) => (Level::Success, format!("Saved {}", path.display())),
+            Err(e) => (
+                Level::Error,
+                format!("Could not save {}: {e}", path.display()),
+            ),
+        };
+        self.notice(level, text);
     }
 
     /// Saves every attachment of one message into a folder the user picks. A name that's already
     /// there gets " (2)" and so on, so nothing is overwritten.
     fn save_all_attachments(&mut self, uid: u32) {
         let Some(raw) = self.thread_msgs.get(&uid).and_then(|m| m.body.as_deref()) else {
-            self.status = Some("The message isn't loaded yet.".into());
+            self.notice(Level::Warning, "The message isn't loaded yet.");
             return;
         };
         let Some(list) = self.attachments.get(&uid).cloned() else {
@@ -4050,11 +4108,18 @@ impl App {
                 None => failed.push(format!("{} (could not be read)", att.name)),
             }
         }
-        self.status = Some(if failed.is_empty() {
-            format!("Saved {saved} attachments to {}", dir.display())
+        let (level, text) = if failed.is_empty() {
+            (
+                Level::Success,
+                format!("Saved {saved} attachments to {}", dir.display()),
+            )
         } else {
-            format!("Saved {saved}; could not save {}", failed.join(", "))
-        });
+            (
+                Level::Error,
+                format!("Saved {saved}; could not save {}", failed.join(", ")),
+            )
+        };
+        self.notice(level, text);
     }
 
     /// The original message, shown as Gmail's "Show original" shows it: a summary, the
@@ -4224,8 +4289,10 @@ impl App {
                 if linkcheck::is_web_address(&info.target) {
                     ctx.open_url(egui::OpenUrl::new_tab(info.target.clone()));
                 } else {
-                    self.status =
-                        Some("That link isn't a web address, so it wasn't opened.".into());
+                    self.notice(
+                        Level::Warning,
+                        "That link isn't a web address, so it wasn't opened.",
+                    );
                 }
                 self.pending_link = None;
             }
@@ -4526,6 +4593,16 @@ fn toolbar_group<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> 
         .inner
 }
 
+/// The colour for a message's level. Colour is never the only cue: each level also has a prefix.
+fn level_colour(ui: &egui::Ui, level: Level) -> egui::Color32 {
+    match level {
+        Level::Info => ui.visuals().text_color(),
+        Level::Success => ui.visuals().hyperlink_color,
+        Level::Warning => egui::Color32::YELLOW,
+        Level::Error => egui::Color32::LIGHT_RED,
+    }
+}
+
 /// A small heading that starts a group in the sidebar: capitals, with a little room above it.
 fn section_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(6.0);
@@ -4822,6 +4899,7 @@ impl eframe::App for App {
 
         egui::Panel::top("status").show(ui, |ui| self.status_bar(ui));
 
+        egui::Panel::bottom("messages").show(ui, |ui| self.message_line(ui));
         let sidebar = egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(self.settings.window.sidebar_width)

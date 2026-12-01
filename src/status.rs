@@ -74,6 +74,8 @@ pub struct Condition {
 pub struct Shown<'a> {
     pub level: Level,
     pub text: &'a str,
+    /// The notice's id, for a notice the user can dismiss. `None` for a condition.
+    pub dismiss: Option<u64>,
 }
 
 /// The status messages the app has right now.
@@ -167,11 +169,13 @@ impl Status {
             return Some(Shown {
                 level: c.level,
                 text: &c.text,
+                dismiss: None,
             });
         }
         self.notices.back().map(|n| Shown {
             level: n.level,
             text: &n.text,
+            dismiss: Some(n.id),
         })
     }
 
@@ -183,10 +187,12 @@ impl Status {
             .map(|c| Shown {
                 level: c.level,
                 text: &c.text,
+                dismiss: None,
             })
             .chain(self.notices.iter().rev().map(|n| Shown {
                 level: n.level,
                 text: &n.text,
+                dismiss: Some(n.id),
             }))
             .collect()
     }
