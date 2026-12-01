@@ -17,6 +17,7 @@ pub mod render;
 pub mod response;
 pub mod search;
 pub mod settings;
+pub mod status;
 pub mod store;
 pub mod text;
 pub mod uidset;
