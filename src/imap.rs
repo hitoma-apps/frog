@@ -256,7 +256,12 @@ impl<S: Read + Write> ImapConn<S> {
     }
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<()> {
-        self.command(&format!("LOGIN {} {}", quote(user), quote(password)))?;
+        let cmd = format!(
+            "LOGIN {} {}",
+            quote("email address", user)?,
+            quote("password", password)?
+        );
+        self.command(&cmd)?;
         Ok(())
     }
 
@@ -274,7 +279,7 @@ impl<S: Read + Write> ImapConn<S> {
 
     /// Selects a mailbox read-write. Returns its message count and UIDVALIDITY.
     pub fn select(&mut self, mailbox: &str) -> Result<Selected> {
-        let resp = self.command(&format!("SELECT {}", quote(mailbox)))?;
+        let resp = self.command(&format!("SELECT {}", quote("mailbox name", mailbox)?))?;
         let mut exists = None;
         for line in &resp.untagged {
             let text = String::from_utf8_lossy(line);
@@ -638,8 +643,17 @@ fn unescape_quoted(s: &str) -> String {
     out
 }
 
-/// Quotes a string for IMAP, escaping `\` and `"`.
-pub fn quote(s: &str) -> String {
+/// Quotes a string for IMAP, escaping `\` and `"`. `what` names it in the error.
+///
+/// A quoted string can't hold a line break or NUL. A line break would end the command early,
+/// and what followed it would be read as a second command, so a mailbox name the server sent
+/// could make the app run a command of the server's choosing. Such a string is refused.
+pub fn quote(what: &str, s: &str) -> Result<String> {
+    if s.contains(['\r', '\n', '\0']) {
+        return Err(ImapError::Protocol(format!(
+            "the {what} contains a line break or NUL character, which can't be sent"
+        )));
+    }
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -649,7 +663,7 @@ pub fn quote(s: &str) -> String {
         out.push(c);
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -666,7 +680,17 @@ mod tests {
 
     #[test]
     fn quoting_escapes_specials() {
-        assert_eq!(quote(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(quote("x", r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn quoting_refuses_line_breaks_and_nul() {
+        for s in ["Work\r\na0002 LOGOUT", "a\nb", "a\rb", "a\0b"] {
+            assert!(
+                matches!(quote("mailbox name", s), Err(ImapError::Protocol(_))),
+                "{s:?}"
+            );
+        }
     }
 }
 
