@@ -123,7 +123,9 @@ impl<S: Read + Write + Send + SetReadTimeout> MailSource for LiveSession<S> {
         for chunk in uids.chunks(FETCH_CHUNK) {
             let items = "UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS BODY.PEEK[HEADER] BODYSTRUCTURE INTERNALDATE";
             for raw in self.conn.uid_fetch(chunk, items).map_err(to_source_error)? {
-                let f = parse_gmail_fetch(&raw).map_err(|e| SourceError::Failed(e.to_string()))?;
+                let Some(f) = parse_or_skip(&raw) else {
+                    continue;
+                };
                 let (Some(uid), Some(msgid)) = (f.uid, f.msgid) else {
                     continue;
                 };
@@ -169,7 +171,9 @@ impl<S: Read + Write + Send + SetReadTimeout> MailSource for LiveSession<S> {
             .uid_fetch(uids, "UID BODY.PEEK[]")
             .map_err(to_source_error)?
         {
-            let f = parse_gmail_fetch(&raw).map_err(|e| SourceError::Failed(e.to_string()))?;
+            let Some(f) = parse_or_skip(&raw) else {
+                continue;
+            };
             if let (Some(uid), Some(body)) = (f.uid, f.body) {
                 out.push((uid, body.to_vec()));
             }
@@ -202,7 +206,9 @@ impl<S: Read + Write + Send + SetReadTimeout> MailSource for LiveSession<S> {
             .uid_fetch(uids, "UID BODYSTRUCTURE INTERNALDATE RFC822.SIZE")
             .map_err(to_source_error)?
         {
-            let f = parse_gmail_fetch(&raw).map_err(|e| SourceError::Failed(e.to_string()))?;
+            let Some(f) = parse_or_skip(&raw) else {
+                continue;
+            };
             if let (Some(uid), Some(attachment)) = (f.uid, f.has_attachment()) {
                 out.push(StructureInfo {
                     uid,
@@ -246,7 +252,9 @@ impl<S: Read + Write + Send + SetReadTimeout> MailSource for LiveSession<S> {
             .uid_fetch_changed_since("UID X-GM-LABELS FLAGS", modseq)
             .map_err(to_source_error)?
         {
-            let f = parse_gmail_fetch(&raw).map_err(|e| SourceError::Failed(e.to_string()))?;
+            let Some(f) = parse_or_skip(&raw) else {
+                continue;
+            };
             if let Some(uid) = f.uid {
                 out.push(MessageUpdate {
                     uid,
@@ -276,6 +284,22 @@ impl<S: Read + Write + Send + SetReadTimeout> MailSource for LiveSession<S> {
     }
 }
 
+/// Parses one FETCH response from a batch. One that can't be read is logged and skipped, so a
+/// single odd message can't fail the whole batch, or fail the load each time it's tried. A
+/// skipped message is missing from the cache, and a later sync asks for it again.
+fn parse_or_skip(raw: &[u8]) -> Option<frog::GmailFetch<'_>> {
+    match parse_gmail_fetch(raw) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            frog::log::log(
+                "IMAP",
+                format!("skipped a FETCH response that couldn't be read: {e}"),
+            );
+            None
+        }
+    }
+}
+
 impl<S: Read + Write> LiveSession<S> {
     /// Labels and read state for the given UIDs, as the server reports them now.
     fn fetch_states(&mut self, uids: &[u32]) -> Result<Vec<MessageUpdate>, SourceError> {
@@ -285,7 +309,9 @@ impl<S: Read + Write> LiveSession<S> {
             .uid_fetch(uids, "UID X-GM-LABELS FLAGS")
             .map_err(to_source_error)?
         {
-            let f = parse_gmail_fetch(&raw).map_err(|e| SourceError::Failed(e.to_string()))?;
+            let Some(f) = parse_or_skip(&raw) else {
+                continue;
+            };
             if let Some(uid) = f.uid {
                 out.push(MessageUpdate {
                     uid,
@@ -341,6 +367,11 @@ mod tests {
     fn fetch_response(set: &str, items: &str) -> String {
         let mut out = String::new();
         for uid in uids_in_set(set) {
+            if uid == 4 {
+                // A response that can't be read: its sequence number isn't a number.
+                out.push_str("* x FETCH (UID 4 X-GM-MSGID 1004)\r\n");
+                continue;
+            }
             let msgid = 1000 + uid;
             let thrid = 900 + uid;
             let labels = match uid {
@@ -486,6 +517,28 @@ mod tests {
         assert_eq!(m1.from, "sender1@example.com");
         assert!(m1.labels.contains("\\Inbox") && m1.labels.contains("Work"));
         assert!(m1.body.is_none(), "headers only until a body is requested");
+    }
+
+    #[test]
+    fn an_unreadable_response_is_skipped_and_the_rest_of_the_batch_kept() {
+        let addr = spawn_fake(Arc::new(Mutex::new(Vec::new())));
+        let mut s = session(addr, "app-pass").unwrap();
+        s.select().unwrap();
+        let mut got: Vec<u32> = s
+            .fetch_headers(&[1, 4, 2])
+            .unwrap()
+            .iter()
+            .map(|m| m.uid)
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![1, 2]);
+        let bodies: Vec<u32> = s
+            .fetch_bodies(&[4, 3])
+            .unwrap()
+            .iter()
+            .map(|b| b.0)
+            .collect();
+        assert_eq!(bodies, vec![3]);
     }
 
     #[test]
