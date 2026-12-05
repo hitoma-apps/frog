@@ -6,12 +6,23 @@
 /// Quoted runs shorter than this stay visible. Longer runs collapse.
 pub const COLLAPSE_QUOTES_AT: usize = 3;
 
+/// Lines the reader draws of one message. The reader lays out every line it shows on every
+/// frame, so without a limit a crafted message of a million short lines would stop the window
+/// responding while it's open. Real mail is far shorter; the rest is in View original and Save.
+pub const MAX_LINES: usize = 3_000;
+/// Characters the reader draws of one message, for the same reason. It matches what the
+/// original view shows.
+pub const MAX_CHARS: usize = 200_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     /// One line of text, as it appears in the message.
     Line(String),
     /// A run of quoted lines, with the `>` markers removed.
     Quote(Vec<String>),
+    /// The message goes on past what the reader shows: `shown` of its `total` lines are drawn.
+    /// The app says so in its own words, so this isn't message text.
+    Cut { shown: usize, total: usize },
 }
 
 /// A piece of one line: plain text, or a web link.
@@ -19,6 +30,34 @@ pub enum Block {
 pub enum Segment<'a> {
     Text(&'a str),
     Link(&'a str),
+}
+
+/// [`blocks`] for at most [`MAX_LINES`] lines and [`MAX_CHARS`] characters of `text`, with a
+/// [`Block::Cut`] at the end if the text goes on.
+pub fn blocks_limited(text: &str) -> Vec<Block> {
+    limited(text, MAX_LINES, MAX_CHARS)
+}
+
+fn limited(text: &str, max_lines: usize, max_chars: usize) -> Vec<Block> {
+    let total = text.lines().count();
+    // The byte offset where the shown text ends: after `max_lines` lines or `max_chars`
+    // characters, whichever comes first.
+    let by_lines = text
+        .match_indices('\n')
+        .nth(max_lines.saturating_sub(1))
+        .map_or(text.len(), |(i, _)| i);
+    let by_chars = text
+        .char_indices()
+        .nth(max_chars)
+        .map_or(text.len(), |(i, _)| i);
+    let end = by_lines.min(by_chars);
+    let mut out = blocks(&text[..end]);
+    // Only text that's left counts: a final line break, or blank lines, aren't worth a notice.
+    if !text[end..].trim().is_empty() {
+        let shown = text[..end].lines().count();
+        out.push(Block::Cut { shown, total });
+    }
+    out
 }
 
 /// Groups a message's lines into blocks. Consecutive quoted lines form one
@@ -133,6 +172,36 @@ mod tests {
             b,
             vec![Block::Quote(vec!["a".into(), "b".into(), "c".into()])]
         );
+    }
+
+    #[test]
+    fn long_text_is_cut_by_lines_or_characters() {
+        let text = "line\n".repeat(10);
+        let b = limited(&text, 4, 1_000);
+        assert_eq!(b.len(), 5);
+        assert_eq!(
+            b[4],
+            Block::Cut {
+                shown: 4,
+                total: 10
+            }
+        );
+        // Characters run out first: 12 characters is two lines and the start of a third.
+        let b = limited(&text, 100, 12);
+        assert_eq!(
+            b.last(),
+            Some(&Block::Cut {
+                shown: 3,
+                total: 10
+            })
+        );
+        assert_eq!(b[2], Block::Line("li".into()));
+        // Short text is drawn whole, with no notice.
+        assert_eq!(limited("a\nb", 4, 100), blocks("a\nb"));
+        assert_eq!(limited(&text, 10, 1_000), blocks(&text));
+        // A cut never splits a character.
+        let b = limited("ééé", 100, 2);
+        assert_eq!(b[0], Block::Line("éé".into()));
     }
 
     #[test]

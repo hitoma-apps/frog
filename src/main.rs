@@ -3760,7 +3760,7 @@ impl App {
             };
             let text = render_plaintext(body).unwrap_or_else(|| "(could not parse message)".into());
             self.found_codes.insert(uid, frog::otp::find(&text));
-            self.rendered.insert(uid, reader::blocks(&text));
+            self.rendered.insert(uid, reader::blocks_limited(&text));
         }
         for &uid in &thread {
             if self.attachments.contains_key(&uid) {
@@ -4002,6 +4002,12 @@ impl App {
                                                             }
                                                         });
                                                     });
+                                                            }
+                                                            Block::Cut { shown, total } => {
+                                                                ui.add_space(6.0);
+                                                                ui.weak(format!(
+                                                                    "This message is long, so only the first {shown} of its {total} lines are shown here. View original or Save has all of it."
+                                                                ));
                                                             }
                                                         }
                                                     }
