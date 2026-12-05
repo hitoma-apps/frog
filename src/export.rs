@@ -1,7 +1,7 @@
 //! Saving a conversation to files: each message as an `.eml`, or the whole thread as text.
 //!
 //! Files are written to the user's Downloads folder and created owner-only on Unix, since they
-//! hold mail.
+//! hold mail. Every file is marked as downloaded from the internet (see [`mark_downloaded`]).
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -52,7 +52,68 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(bytes)
+    options.open(path)?.write_all(bytes)?;
+    mark_downloaded(path);
+    Ok(())
+}
+
+/// Marks a file as downloaded from the internet, as browsers do: on Windows it gets the
+/// Mark of the Web (a `Zone.Identifier` stream with `ZoneId=3`), and on macOS the
+/// `com.apple.quarantine` attribute. The system then treats it as untrusted: SmartScreen and
+/// Gatekeeper check programs before they run, and Office opens documents in Protected View with
+/// macros blocked. Without the mark, a program or macro document saved from a message would run
+/// with none of those checks.
+///
+/// This is best effort. Some drives, such as FAT32 or network shares, can't hold the mark, and
+/// that mustn't stop the file being saved, so a failure is only logged. Linux has no such mark.
+pub fn mark_downloaded(path: &Path) {
+    if let Err(e) = mark_downloaded_os(path) {
+        crate::log::log(
+            "EXPORT",
+            format!("could not mark a saved file as downloaded: {e}"),
+        );
+    }
+}
+
+#[cfg(windows)]
+fn mark_downloaded_os(path: &Path) -> io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+#[cfg(target_os = "macos")]
+fn mark_downloaded_os(path: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // Flags, time (hex), and the app that saved it, in the form browsers write.
+    let value = format!("0081;{now:08x};FROG;");
+    // SAFETY: both strings are NUL-terminated and outlive the call, and `value` is passed with
+    // its length.
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn mark_downloaded_os(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Writes `bytes` into `dir` as `name`, or as `name (2)` and so on if that is taken. The file is
@@ -74,6 +135,8 @@ pub fn write_download_to(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Pat
         match new_private_file(&path) {
             Ok(mut out) => {
                 out.write_all(bytes)?;
+                drop(out);
+                mark_downloaded(&path);
                 return Ok(path);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
@@ -113,6 +176,8 @@ pub fn write_eml(parent: &Path, subject: &str, items: &[Item]) -> io::Result<Pat
 pub fn write_text(parent: &Path, subject: &str, items: &[Item]) -> io::Result<PathBuf> {
     let (path, mut file) = create_unique_file(parent, &safe_file_name(subject), "txt")?;
     file.write_all(thread_text(items).as_bytes())?;
+    drop(file);
+    mark_downloaded(&path);
     Ok(path)
 }
 
@@ -164,7 +229,9 @@ fn create_unique_file(
 
 /// Writes a new owner-only file. Refuses to overwrite one.
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    new_private_file(path)?.write_all(bytes)
+    new_private_file(path)?.write_all(bytes)?;
+    mark_downloaded(path);
+    Ok(())
 }
 
 fn new_private_file(path: &Path) -> io::Result<std::fs::File> {
@@ -217,6 +284,38 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&first).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every way of saving marks the file as downloaded from the internet.
+    #[cfg(windows)]
+    #[test]
+    fn saved_files_carry_the_mark_of_the_web() {
+        let dir = temp("motw");
+        let zone = |p: &Path| {
+            let mut stream = p.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            std::fs::read_to_string(stream).unwrap_or_default()
+        };
+        let one = dir.join("one.docm");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_private_file(&one, b"x").unwrap();
+        let two = write_download_to(&dir, "two.exe", b"x").unwrap();
+        let three = write_text(&dir, "Hi", &[]).unwrap();
+        let folder = write_eml(
+            &dir,
+            "Hi",
+            &[Item {
+                from: "",
+                subject: "",
+                date: "",
+                raw: RAW,
+            }],
+        )
+        .unwrap();
+        for path in [one, two, three, folder.join("001.eml")] {
+            assert!(zone(&path).contains("ZoneId=3"), "{}", path.display());
         }
         std::fs::remove_dir_all(&dir).ok();
     }
