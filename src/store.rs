@@ -2108,6 +2108,9 @@ impl Store {
         Ok(out)
     }
 
+    /// Threads whose newest message is one the account sent, newest first, at most `limit`,
+    /// each with its message count. A message counts as sent only if Gmail labelled it `\Sent`:
+    /// anyone can put the account's address in a From line, so the address alone doesn't do.
     pub fn waiting_for_reply(
         &self,
         account: &str,
@@ -2119,6 +2122,8 @@ impl Store {
              FROM threads t
              JOIN messages m ON m.msgid = t.head_msgid
              WHERE m.from_email = ?1
+               AND EXISTS (SELECT 1 FROM message_labels l
+                           WHERE l.msgid = m.msgid AND l.label = '\\Sent')
                AND NOT EXISTS (SELECT 1 FROM message_labels l
                                WHERE l.msgid = m.msgid AND l.label = '\\Draft')
              ORDER BY COALESCE(m.received, m.sent) DESC, t.thrid DESC
@@ -2576,16 +2581,20 @@ mod tests {
         let mut a1 = msg(1, 1, &["Work"]);
         a1.from_email = "bob@example.com".into();
         a1.thrid = 500;
-        let mut a2 = msg(2, 2, &["Work"]);
+        let mut a2 = msg(2, 2, &["Work", "\\Sent"]);
         a2.from_email = "me@example.com".into();
         a2.thrid = 500;
-        let mut b1 = msg(3, 3, &["Work"]);
+        let mut b1 = msg(3, 3, &["Work", "\\Sent"]);
         b1.from_email = "me@example.com".into();
         b1.thrid = 600;
         let mut b2 = msg(4, 4, &["Work"]);
         b2.from_email = "bob@example.com".into();
         b2.thrid = 600;
-        s.upsert_messages(&[a1, a2, b1, b2]).unwrap();
+        // Someone else's mail with the account's address forged in its From line.
+        let mut forged = msg(5, 5, &["\\Inbox"]);
+        forged.from_email = "me@example.com".into();
+        forged.thrid = 700;
+        s.upsert_messages(&[a1, a2, b1, b2, forged]).unwrap();
         let rows = s.waiting_for_reply("ME@example.com", 10).unwrap();
         let thrids: Vec<u64> = rows.iter().map(|(m, _)| m.thrid).collect();
         assert_eq!(thrids, vec![500]);
