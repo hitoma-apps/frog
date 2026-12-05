@@ -67,7 +67,8 @@ pub fn safe_name(name: &str) -> String {
     }
 }
 
-/// Whether a file name is a program or script, which can run code when opened.
+/// Whether a file can run code when opened: a program, a script, a macro document, or a web page
+/// or image that opens in the browser, where it can run script and ask for a password.
 pub fn is_program(name: &str) -> bool {
     // Checked on the cleaned name, so a hidden override can't hide the real extension.
     const PROGRAMS: &[&str] = &[
@@ -113,6 +114,50 @@ pub fn is_program(name: &str) -> bool {
         "img",
         "vhd",
         "vhdx",
+        "msix",
+        "msixbundle",
+        "appx",
+        "appxbundle",
+        "cab",
+        "vb",
+        "ws",
+        "ps2",
+        "ps1xml",
+        "ps2xml",
+        "psc2",
+        "mshxml",
+        "msh",
+        "msh1",
+        "msh2",
+        "jnlp",
+        "pyw",
+        "pyz",
+        "settingcontent-ms",
+        "library-ms",
+        "search-ms",
+        "searchconnector-ms",
+        "website",
+        "diagcab",
+        "theme",
+        "themepack",
+        "xbap",
+        // Files Windows hands to an Office app that can run code or fetch remote data.
+        "one",
+        "onepkg",
+        "iqy",
+        "slk",
+        "xlm",
+        "wbk",
+        // Web pages and images that open in the browser, where they can run script and ask for
+        // a password: the usual form of a phishing attachment.
+        "html",
+        "htm",
+        "xhtml",
+        "shtml",
+        "mht",
+        "mhtml",
+        "svg",
+        "svgz",
         // Office files that can carry macros.
         "docm",
         "dotm",
@@ -137,6 +182,18 @@ pub fn is_program(name: &str) -> bool {
         "app",
         "pkg",
         "dmg",
+        "deb",
+        "rpm",
+        "flatpakref",
+        "snap",
+        "scpt",
+        "scptd",
+        "applescript",
+        "terminal",
+        "workflow",
+        "webloc",
+        "inetloc",
+        "fileloc",
     ];
     crate::text::strip_hidden(name)
         .rsplit_once('.')
@@ -179,6 +236,34 @@ mod tests {
         assert!(is_program("macro.docm"));
         assert!(!is_program("report.pdf"));
         assert!(!is_program("photo.jpeg"));
+    }
+
+    #[test]
+    fn web_pages_and_newer_installers_are_flagged() {
+        for name in [
+            "invoice.html",
+            "Statement.HTM",
+            "scan.svg",
+            "archive.mht",
+            "notes.one",
+            "query.iqy",
+            "Setup.msix",
+            "shortcut.search-ms",
+            "app.deb",
+            "run.terminal",
+            "link.webloc",
+        ] {
+            assert!(is_program(name), "{name}");
+        }
+        for name in [
+            "photo.png",
+            "notes.txt",
+            "data.csv",
+            "slides.pptx",
+            "archive.zip",
+        ] {
+            assert!(!is_program(name), "{name}");
+        }
     }
 
     #[test]

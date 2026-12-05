@@ -3960,7 +3960,7 @@ impl App {
                                                         let mut hover = format!("{}\nChoose where to save it.", att.content_type);
                                                         let program = attachments::is_program(&att.name);
                                                         if program {
-                                                            hover.push_str("\nA program file: review it before opening.");
+                                                            hover.push_str("\nThis kind of file can run code or ask for a password when opened. Review it before opening.");
                                                         }
                                                         let text = format!(
                                                             "{}{} ({})",
