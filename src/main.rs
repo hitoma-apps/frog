@@ -752,8 +752,6 @@ struct App {
     link: Option<Link>,
     connecting: bool,
     connected: bool,
-    /// The connection dropped and the worker is reconnecting.
-    reconnecting: bool,
     /// Messages in the mailbox, from the last SELECT.
     mailbox_total: usize,
     /// Headers held locally, out of `mailbox_total`.
@@ -850,6 +848,13 @@ impl App {
                 updates::Event::Ready(version) => UpdateState::Ready(version),
                 updates::Event::Failed(why) => UpdateState::Failed(why),
             };
+            match &self.update_state {
+                UpdateState::Ready(version) => {
+                    let text = format!("FROG {version} is ready.");
+                    self.status.set_condition("update", Level::Info, text);
+                }
+                _ => self.status.clear_condition("update"),
+            }
         }
     }
 
@@ -945,7 +950,6 @@ impl App {
             link: None,
             connecting: false,
             connected: false,
-            reconnecting: false,
             mailbox_total: 0,
             cached_count: 0,
             login,
@@ -1009,6 +1013,10 @@ impl App {
         self.connecting = true;
         self.cache_opening = Some(Instant::now());
         self.cache_slow_noted = false;
+        self.status
+            .set_condition("connection", Level::Info, "Connecting to Gmail…");
+        self.status
+            .set_condition("cache", Level::Info, "Opening the mail cache…");
         let body_cap = self.settings.body_cache_mib * 1024 * 1024;
         self.link = Some(worker::spawn_gmail(
             user,
@@ -1043,10 +1051,14 @@ impl App {
 
     fn handle_event(&mut self, ev: Event) {
         match ev {
-            Event::CacheReady => self.cache_opening = None,
+            Event::CacheReady => {
+                self.cache_opening = None;
+                self.status.clear_condition("cache");
+            }
             Event::Connected => {
                 self.connecting = false;
                 self.connected = true;
+                self.status.clear_condition("connection");
                 self.loading = Some((0, 0));
                 self.send(Command::Load {
                     limit: self.settings.page_size,
@@ -1055,6 +1067,11 @@ impl App {
             Event::ConnectFailed(e) => {
                 self.connecting = false;
                 self.link = None;
+                self.status.set_condition(
+                    "connection",
+                    Level::Error,
+                    format!("Not connected: {e}"),
+                );
                 self.login.error = Some(e);
             }
             Event::Reset => {
@@ -1078,10 +1095,12 @@ impl App {
                 }
                 self.view_stale = true;
             }
-            Event::Reconnecting => self.reconnecting = true,
-            Event::Reconnected => {
-                self.reconnecting = false;
-            }
+            Event::Reconnecting => self.status.set_condition(
+                "connection",
+                Level::Warning,
+                "Connection lost. Reconnecting…",
+            ),
+            Event::Reconnected => self.status.clear_condition("connection"),
             Event::LoadStarted { total } => self.loading = Some((self.cached_count, total)),
             Event::LoadFinished => {
                 self.loading = None;
@@ -1342,6 +1361,8 @@ impl App {
             Event::Crashed(why) => {
                 self.checking = false;
                 self.loading = None;
+                self.status
+                    .set_condition("crash", Level::Error, why.clone());
                 self.crashed = Some(why);
             }
         }
@@ -1980,8 +2001,8 @@ impl App {
 
     /// Tells the user when the cache is slow to open. On Windows that's often Defender scanning
     /// the file, which can take a minute or more, so the wait is explained rather than left.
-    /// The bottom bar: the message that's showing. An error has a × to dismiss it. Hovering the
-    /// bar lists every message that's showing.
+    /// The bottom bar: the message that's showing, and the actions that go with it. An error
+    /// has a × to dismiss it. Hovering the message lists every message that's showing.
     fn message_line(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         self.status.expire(now);
@@ -1991,30 +2012,53 @@ impl App {
                 .request_repaint_after(at.saturating_duration_since(now));
         }
         let mut dismiss = None;
+        let mut restart = false;
+        let mut apply_update = false;
         ui.horizontal(|ui| {
-            let Some(shown) = self.status.current() else {
-                return;
-            };
-            let label = ui.colored_label(
-                level_colour(ui, shown.level),
-                format!("{}{}", shown.level.prefix(), shown.text),
-            );
-            label.on_hover_ui(|ui| {
-                for message in self.status.all() {
-                    ui.colored_label(
-                        level_colour(ui, message.level),
-                        format!("{}{}", message.level.prefix(), message.text),
-                    );
+            if let Some(shown) = self.status.current() {
+                let label = ui.colored_label(
+                    level_colour(ui, shown.level),
+                    format!("{}{}", shown.level.prefix(), shown.text),
+                );
+                label.on_hover_ui(|ui| {
+                    for message in self.status.all() {
+                        ui.colored_label(
+                            level_colour(ui, message.level),
+                            format!("{}{}", message.level.prefix(), message.text),
+                        );
+                    }
+                });
+                if let Some(id) = shown.dismiss
+                    && ui.small_button("×").on_hover_text("Dismiss").clicked()
+                {
+                    dismiss = Some(id);
                 }
-            });
-            if let Some(id) = shown.dismiss
-                && ui.small_button("×").on_hover_text("Dismiss").clicked()
+            }
+            if self.crashed.is_some()
+                && ui
+                    .button("Restart")
+                    .on_hover_text("Start the background work again. The cache is checked first.")
+                    .clicked()
             {
-                dismiss = Some(id);
+                restart = true;
+            }
+            if matches!(self.update_state, UpdateState::Ready(_))
+                && ui
+                    .button("Restart to update")
+                    .on_hover_text("Closes FROG, installs the update, and starts it again.")
+                    .clicked()
+            {
+                apply_update = true;
             }
         });
         if let Some(id) = dismiss {
             self.status.dismiss(id);
+        }
+        if restart {
+            self.restart_worker();
+        }
+        if apply_update {
+            let _ = self.updates.commands.send(updates::Command::ApplyNow);
         }
     }
 
@@ -2029,7 +2073,8 @@ impl App {
         };
         if since.elapsed() >= CACHE_SLOW_AFTER && !self.cache_slow_noted {
             self.cache_slow_noted = true;
-            self.notice(
+            self.status.set_condition(
+                "cache",
                 Level::Warning,
                 "Still opening the mail cache. An antivirus scan, such as Windows Defender, can \
                  slow this down. The list fills in when it's done.",
@@ -2821,6 +2866,7 @@ impl App {
             return;
         };
         self.crashed = None;
+        self.status.clear_condition("crash");
         // Dropping the old link ends the old threads, once they notice.
         self.link = None;
         self.change_list();
@@ -2828,48 +2874,11 @@ impl App {
         self.rendered.clear();
         self.requested_bodies.clear();
         self.open_thread = None;
-        self.reconnecting = false;
         self.start_gmail(user, password);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let mut restart = false;
-        if let Some(why) = &self.crashed {
-            ui.horizontal(|ui| {
-                ui.colored_label(egui::Color32::LIGHT_RED, why);
-                if ui
-                    .button("Restart")
-                    .on_hover_text("Start the background work again. The cache is checked first.")
-                    .clicked()
-                {
-                    restart = true;
-                }
-            });
-        }
-        if restart {
-            self.restart_worker();
-        }
-        if let UpdateState::Ready(version) = &self.update_state {
-            let version = version.clone();
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    ui.visuals().hyperlink_color,
-                    format!("FROG {version} is ready."),
-                );
-                if ui
-                    .button("Restart to update")
-                    .on_hover_text("Closes FROG, installs the update, and starts it again.")
-                    .clicked()
-                {
-                    let _ = self.updates.commands.send(updates::Command::ApplyNow);
-                }
-            });
-        }
         ui.horizontal(|ui| {
-            if self.reconnecting {
-                ui.spinner();
-                ui.colored_label(egui::Color32::YELLOW, "Connection lost. Reconnecting…");
-            }
             if let Some((loaded, total)) = self.loading {
                 ui.spinner();
                 if total == 0 {
