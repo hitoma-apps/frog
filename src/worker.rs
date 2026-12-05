@@ -1069,11 +1069,16 @@ impl Worker {
             return self.op_load(src, self.state.limit);
         };
 
-        let new: Vec<u32> = src
-            .search_from(highest + 1)?
-            .into_iter()
-            .filter(|&u| u > highest)
-            .collect();
+        // UIDs come from the server. No UID can follow the largest one, and adding to it would
+        // overflow.
+        let new: Vec<u32> = match highest.checked_add(1) {
+            Some(next) => src
+                .search_from(next)?
+                .into_iter()
+                .filter(|&u| u > highest)
+                .collect(),
+            None => Vec::new(),
+        };
         let arrivals = if new.is_empty() {
             Vec::new()
         } else {
@@ -1727,6 +1732,33 @@ mod tests {
     use crate::backend::MockSource;
     use frog::store::DEFAULT_BODY_CAP;
     use std::collections::HashSet;
+
+    /// A server that reports the largest possible UID: checking for newer mail must not
+    /// overflow (which panicked in debug builds and stopped the worker).
+    #[test]
+    fn a_check_after_the_largest_uid_does_not_overflow() {
+        let (tx, events) = channel();
+        let mut worker = Worker {
+            source: None,
+            connect: Box::new(|| Err("unused".into())),
+            state: State {
+                limit: 10,
+                highest: Some(u32::MAX),
+                ..State::default()
+            },
+            emit: Emitter {
+                tx,
+                ctx: egui::Context::default(),
+            },
+            keepalive: KEEPALIVE,
+            retry_base: RETRY_BASE,
+            store: None,
+        };
+        let mut src = MockSource::demo();
+        worker.op_check(&mut src).unwrap();
+        assert_eq!(worker.state.highest, Some(u32::MAX));
+        assert!(events.try_iter().any(|e| matches!(e, Event::CheckFinished)));
+    }
 
     /// Wraps the demo mailbox and fails with a dropped connection while `fail` is set.
     struct Flaky {
