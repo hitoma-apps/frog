@@ -21,6 +21,19 @@ pub fn strip_hidden(text: &str) -> String {
     text.chars().filter(|&c| !is_hidden_or_bidi(c)).collect()
 }
 
+/// `text` on one line: line breaks, tabs and other control characters become spaces, and runs
+/// of spaces become one. For senders and subjects, which a message can encode with line breaks
+/// in them: drawn as they are, a subject could add a line under the real sender that reads as a
+/// different one, such as "From: PayPal <service@paypal.com>".
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A file name that Windows accepts. A device name such as `CON`, `NUL` or `COM1` (with or without
 /// an extension) gets a `_` in front, since writing to it reaches a device. Trailing dots and
 /// spaces are removed, and the name is cut to `max_bytes`, on a character boundary. May return an
@@ -63,6 +76,16 @@ mod tests {
         // "report" + RLO + "cod.exe" would display as "reportexe.doc".
         assert_eq!(strip_hidden("report\u{202E}cod.exe"), "reportcod.exe");
         assert_eq!(strip_hidden("a\u{200B}b\u{FEFF}c\u{2066}d\u{2069}"), "abcd");
+    }
+
+    #[test]
+    fn one_line_turns_line_breaks_into_spaces() {
+        assert_eq!(
+            one_line("Hi\nFrom: PayPal <service@paypal.com>"),
+            "Hi From: PayPal <service@paypal.com>"
+        );
+        assert_eq!(one_line("  a\r\n\tb  c "), "a b c");
+        assert_eq!(one_line("plain"), "plain");
     }
 
     #[test]

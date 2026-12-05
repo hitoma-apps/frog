@@ -2170,7 +2170,7 @@ impl Store {
                     messages: r.get::<_, i64>(1)? as usize,
                     unread: r.get::<_, i64>(2)? as usize,
                     latest: r.get(3)?,
-                    display: r.get(4)?,
+                    display: crate::text::one_line(&r.get::<_, String>(4)?),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2200,8 +2200,8 @@ impl Store {
                 Ok(LargeMessage {
                     uid: r.get(0)?,
                     thrid: r.get::<_, i64>(1)? as u64,
-                    from: r.get(2)?,
-                    subject: r.get(3)?,
+                    from: crate::text::one_line(&r.get::<_, String>(2)?),
+                    subject: crate::text::one_line(&r.get::<_, String>(3)?),
                     received: r.get(4)?,
                     size: r.get::<_, i64>(5)? as u64,
                     attachment: r.get::<_, Option<bool>>(6)?.unwrap_or(false),

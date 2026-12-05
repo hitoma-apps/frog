@@ -16,8 +16,8 @@ pub fn content(items: &[NewMail], detail: NotificationDetail) -> (String, String
     let items: Vec<NewMail> = items
         .iter()
         .map(|m| NewMail {
-            from: one_line(&m.from),
-            subject: one_line(&m.subject),
+            from: frog::text::one_line(&m.from),
+            subject: frog::text::one_line(&m.subject),
         })
         .collect();
     let items = items.as_slice();
@@ -52,17 +52,6 @@ pub fn content(items: &[NewMail], detail: NotificationDetail) -> (String, String
                 .join("\n"),
         ),
     }
-}
-
-/// `text` on one line: line breaks, tabs and other control characters become spaces, and runs
-/// of spaces become one.
-pub fn one_line(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Escapes the characters that start markup, so the text is shown exactly as it was written.

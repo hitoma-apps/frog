@@ -144,14 +144,14 @@ impl Message {
         let (from, subject, date) = match &parsed {
             Some(m) => (
                 // Names and subjects are cleaned here, so a right-to-left override can't make
-                // them read differently from what they are.
-                frog::text::strip_hidden(
+                // them read differently from what they are, and a line break can't add a line.
+                clean_line(
                     m.from()
                         .and_then(|a| a.first())
                         .and_then(|a| a.name().or(a.address()))
                         .unwrap_or("(unknown)"),
                 ),
-                frog::text::strip_hidden(m.subject().unwrap_or("(no subject)")),
+                clean_line(m.subject().unwrap_or("(no subject)")),
                 m.date().map(|d| d.to_rfc822()).unwrap_or_default(),
             ),
             None => (
@@ -211,9 +211,10 @@ impl Message {
             uid: c.uid?,
             labels: c.labels,
             seen: c.seen,
-            from: c.from,
+            // Cleaned again, for messages cached before line breaks were taken out.
+            from: frog::text::one_line(&c.from),
             from_email: c.from_email,
-            subject: c.subject,
+            subject: frog::text::one_line(&c.subject),
             date: c.date,
             sent: c.sent,
             auth: frog::auth::checks(&c.headers),
@@ -221,6 +222,11 @@ impl Message {
             body: None,
         })
     }
+}
+
+/// A sender or subject as it's shown: no hidden or direction-changing characters, on one line.
+fn clean_line(text: &str) -> String {
+    frog::text::one_line(&frog::text::strip_hidden(text))
 }
 
 /// Everything the worker needs from a mailbox.
@@ -705,6 +711,25 @@ mod tests {
 
     fn labels_of(src: &mut MockSource, uid: u32) -> BTreeSet<String> {
         src.fetch_headers(&[uid]).unwrap().pop().unwrap().labels
+    }
+
+    #[test]
+    fn encoded_line_breaks_stay_out_of_senders_and_subjects() {
+        // The subject decodes to "Hi\nFrom: PayPal <service@paypal.com>", and the name to
+        // "PayPal\nReal name".
+        let headers = b"From: =?UTF-8?Q?PayPal=0AReal_name?= <m@evil.example>\r\nSubject: =?UTF-8?B?SGkKRnJvbTogUGF5UGFsIDxzZXJ2aWNlQHBheXBhbC5jb20+?=\r\n\r\n";
+        let m = Message::from_headers(1, 1, 1, Vec::new(), false, headers.to_vec());
+        assert_eq!(m.subject, "Hi From: PayPal <service@paypal.com>");
+        assert_eq!(m.from, "PayPal Real name");
+        // A message cached before the fix is cleaned when it's read back.
+        let mut cached = m.to_cached();
+        cached.subject = "Hi\nFrom: PayPal".into();
+        cached.from = "PayPal\r\nReal name".into();
+        let back = Message::from_cached(cached).unwrap();
+        assert_eq!(
+            (back.from.as_str(), back.subject.as_str()),
+            ("PayPal Real name", "Hi From: PayPal")
+        );
     }
 
     #[test]
