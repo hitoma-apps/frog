@@ -200,9 +200,26 @@ fn check_host(host: &str, warnings: &mut Vec<String>) -> String {
     }
     let labels: Vec<&str> = host.split('.').collect();
     let tld = labels.last().copied().unwrap_or("");
+    // A top-level domain written in punycode (`xn--p1ai` is `рф`) is compared in its own script.
+    let decoded_tld = ace_label(tld).and_then(punycode_decode);
+    let tld = decoded_tld.as_deref().unwrap_or(tld);
     let mut ascii = Vec::with_capacity(labels.len());
     for label in &labels {
         if label.is_ascii() {
+            // A link can be written in punycode already, which reads as gibberish rather than
+            // as the name it stands for, so the name it stands for is checked too.
+            if let Some(code) = ace_label(label) {
+                match punycode_decode(code).filter(|d| !d.is_ascii()) {
+                    Some(decoded) => {
+                        if let Some(w) = check_label(&decoded, tld) {
+                            warnings.push(format!("{w} It is written as \"{label}\"."));
+                        }
+                    }
+                    None => warnings.push(format!(
+                        "\"{label}\" is not a valid international name, so what it stands for can't be checked."
+                    )),
+                }
+            }
             ascii.push(label.to_string());
             continue;
         }
@@ -421,23 +438,89 @@ fn script_name(s: Script) -> String {
     }
 }
 
-/// Punycode encoding (RFC 3492) of one label, without the `xn--` prefix.
-fn punycode(input: &str) -> Option<String> {
-    const BASE: u32 = 36;
-    const TMIN: u32 = 1;
-    const TMAX: u32 = 26;
-    const SKEW: u32 = 38;
-    const DAMP: u32 = 700;
-    fn adapt(mut delta: u32, points: u32, first: bool) -> u32 {
-        delta = if first { delta / DAMP } else { delta / 2 };
-        delta += delta / points;
-        let mut k = 0;
-        while delta > ((BASE - TMIN) * TMAX) / 2 {
-            delta /= BASE - TMIN;
+// Punycode parameters (RFC 3492 section 5).
+const BASE: u32 = 36;
+const TMIN: u32 = 1;
+const TMAX: u32 = 26;
+const SKEW: u32 = 38;
+const DAMP: u32 = 700;
+
+/// The bias adaptation step of RFC 3492 section 6.1.
+fn adapt(mut delta: u32, points: u32, first: bool) -> u32 {
+    delta = if first { delta / DAMP } else { delta / 2 };
+    delta += delta / points;
+    let mut k = 0;
+    while delta > ((BASE - TMIN) * TMAX) / 2 {
+        delta /= BASE - TMIN;
+        k += BASE;
+    }
+    k + (BASE - TMIN + 1) * delta / (delta + SKEW)
+}
+
+/// The threshold for digit position `k` (RFC 3492 section 6.2).
+fn threshold(k: u32, bias: u32) -> u32 {
+    if k <= bias {
+        TMIN
+    } else if k >= bias + TMAX {
+        TMAX
+    } else {
+        k - bias
+    }
+}
+
+/// The punycode part of a label written as `xn--…`, if it is one.
+fn ace_label(label: &str) -> Option<&str> {
+    label
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("xn--"))
+        .map(|_| &label[4..])
+}
+
+/// Punycode decoding (RFC 3492 section 6.2) of one label, without the `xn--` prefix, lower-cased.
+/// `None` if it isn't valid punycode. Labels are at most 63 bytes, so longer input is refused,
+/// which also keeps the work small.
+fn punycode_decode(input: &str) -> Option<String> {
+    if input.is_empty() || input.len() > 63 || !input.is_ascii() {
+        return None;
+    }
+    let (basic, extended) = match input.rfind('-') {
+        Some(i) => (&input[..i], &input[i + 1..]),
+        None => ("", input),
+    };
+    let mut out: Vec<char> = basic.chars().collect();
+    let (mut n, mut i, mut bias) = (128u32, 0u32, 72u32);
+    let mut digits = extended.bytes().peekable();
+    while digits.peek().is_some() {
+        let old_i = i;
+        let mut w = 1u32;
+        let mut k = BASE;
+        loop {
+            let d = match digits.next()? {
+                b @ b'a'..=b'z' => u32::from(b - b'a'),
+                b @ b'A'..=b'Z' => u32::from(b - b'A'),
+                b @ b'0'..=b'9' => u32::from(b - b'0') + 26,
+                _ => return None,
+            };
+            i = i.checked_add(d.checked_mul(w)?)?;
+            let t = threshold(k, bias);
+            if d < t {
+                break;
+            }
+            w = w.checked_mul(BASE - t)?;
             k += BASE;
         }
-        k + (BASE - TMIN + 1) * delta / (delta + SKEW)
+        let len = out.len() as u32 + 1;
+        bias = adapt(i - old_i, len, old_i == 0);
+        n = n.checked_add(i / len)?;
+        i %= len;
+        out.insert(i as usize, char::from_u32(n)?);
+        i += 1;
     }
+    Some(out.into_iter().collect::<String>().to_lowercase())
+}
+
+/// Punycode encoding (RFC 3492) of one label, without the `xn--` prefix.
+fn punycode(input: &str) -> Option<String> {
     fn digit(d: u32) -> char {
         if d < 26 {
             (b'a' + d as u8) as char
@@ -465,13 +548,7 @@ fn punycode(input: &str) -> Option<String> {
                 let mut q = delta;
                 let mut k = BASE;
                 loop {
-                    let t = if k <= bias {
-                        TMIN
-                    } else if k >= bias + TMAX {
-                        TMAX
-                    } else {
-                        k - bias
-                    };
+                    let t = threshold(k, bias);
                     if q < t {
                         break;
                     }
@@ -526,6 +603,54 @@ mod tests {
         assert_eq!(punycode("аpple").as_deref(), Some("pple-43d"));
         assert_eq!(punycode("中国").as_deref(), Some("fiqs8s"));
         assert_eq!(punycode("παράδειγμα").as_deref(), Some("hxajbheg2az3al"));
+    }
+
+    #[test]
+    fn punycode_decodes_what_it_encodes() {
+        assert_eq!(punycode_decode("bcher-kva").as_deref(), Some("bücher"));
+        assert_eq!(punycode_decode("fiqs8s").as_deref(), Some("中国"));
+        for label in [
+            "bücher",
+            "аpple",
+            "аррӏе",
+            "παράδειγμα",
+            "例え",
+            "한국",
+            "пример",
+        ] {
+            let code = punycode(label).unwrap();
+            assert_eq!(punycode_decode(&code).as_deref(), Some(label), "{code}");
+        }
+        for bad in ["", "!!", "zzzzzzzzzzzz", &"a".repeat(64), "ü"] {
+            assert!(
+                punycode_decode(bad).filter(|d| !d.is_ascii()).is_none(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn links_already_in_punycode_are_checked() {
+        // Cyrillic а in "apple", and an all-Cyrillic "apple", written as punycode.
+        let mixed = analyze("https://xn--pple-43d.com/login");
+        assert!(mixed.suspicious());
+        assert!(
+            mixed.warnings[0].contains("xn--pple-43d"),
+            "{:?}",
+            mixed.warnings
+        );
+        let whole = format!("https://xn--{}.com/", punycode("аррӏе").unwrap());
+        assert!(warned(&whole), "{whole}");
+        // Honest names in punycode pass, a Cyrillic name under a punycode .рф included.
+        for u in [
+            "https://xn--bcher-kva.de/",
+            "https://XN--BCHER-KVA.de/",
+            &format!("https://xn--{}.xn--p1ai/", punycode("аррӏе").unwrap()),
+        ] {
+            assert!(!warned(u), "{u}: {:?}", analyze(u).warnings);
+        }
+        // Not valid punycode.
+        assert!(warned("https://xn--!!.com/"));
     }
 
     #[test]
