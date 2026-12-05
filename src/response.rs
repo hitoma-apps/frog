@@ -39,6 +39,14 @@ pub enum ParseError {
     BadFetch(&'static str),
 }
 
+/// How deeply lists are read. A crafted message can make the server send a `BODYSTRUCTURE`
+/// nested as deeply as its MIME parts are, and reading each level is a call on the stack, so
+/// without a limit one message could overflow the stack and abort the app. A list deeper than
+/// this is skipped without recursing and read as `NIL`, so the rest of the response (the UID,
+/// headers and labels) is still read. `mail-parser` reads at most 64 MIME levels, and each
+/// takes one or two levels here, with a few more for a part's fields.
+pub const MAX_DEPTH: usize = 256;
+
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -58,6 +66,8 @@ impl std::error::Error for ParseError {}
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// How many lists the cursor is inside.
+    depth: usize,
 }
 
 impl<'a> Cursor<'a> {
@@ -90,6 +100,11 @@ impl<'a> Cursor<'a> {
         match self.peek() {
             None => Err(ParseError::UnexpectedEof),
             Some(b'(') => {
+                if self.depth >= MAX_DEPTH {
+                    self.skip_list()?;
+                    return Ok(Value::Nil);
+                }
+                self.depth += 1;
                 self.pos += 1;
                 let mut items = Vec::new();
                 loop {
@@ -103,12 +118,41 @@ impl<'a> Cursor<'a> {
                         Some(_) => items.push(self.value()?),
                     }
                 }
+                self.depth -= 1;
                 Ok(Value::List(items))
             }
             Some(b'"') => self.quoted(),
             Some(b'{') => self.literal(),
             Some(_) => self.atom(),
         }
+    }
+
+    /// Moves past one list, with everything nested in it, without recursing.
+    fn skip_list(&mut self) -> Result<(), ParseError> {
+        self.expect(b'(')?;
+        let mut open = 1usize;
+        while open > 0 {
+            match self.peek() {
+                None => return Err(ParseError::UnexpectedEof),
+                Some(b'(') => {
+                    open += 1;
+                    self.pos += 1;
+                }
+                Some(b')') => {
+                    open -= 1;
+                    self.pos += 1;
+                }
+                // Strings and literals may hold parentheses, so they're read whole.
+                Some(b'"') => {
+                    self.quoted()?;
+                }
+                Some(b'{') => {
+                    self.literal()?;
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+        Ok(())
     }
 
     fn quoted(&mut self) -> Result<Value<'a>, ParseError> {
@@ -215,7 +259,11 @@ pub struct FetchResponse<'a> {
 
 /// Parses a single untagged FETCH response line (including any literals).
 pub fn parse_fetch(buf: &[u8]) -> Result<FetchResponse<'_>, ParseError> {
-    let mut c = Cursor { buf, pos: 0 };
+    let mut c = Cursor {
+        buf,
+        pos: 0,
+        depth: 0,
+    };
     c.expect(b'*')?;
     c.skip_spaces();
     let seq = match c.value()? {
@@ -402,6 +450,48 @@ mod label_tests {
         let raw = b"* 1 FETCH (UID 5 X-GM-LABELS ({4}\r\nWork) X-GM-MSGID 9)\r\n";
         let f = parse_gmail_fetch(raw).unwrap();
         assert_eq!(f.labels, vec!["Work"]);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn nested(depth: usize) -> Vec<u8> {
+        let mut line = b"* 1 FETCH (UID 1 BODYSTRUCTURE ".to_vec();
+        line.extend(std::iter::repeat_n(b'(', depth));
+        line.extend(std::iter::repeat_n(b')', depth));
+        line.extend_from_slice(b")\r\n");
+        line
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_is_read() {
+        assert!(parse_gmail_fetch(&nested(MAX_DEPTH)).is_ok());
+    }
+
+    #[test]
+    fn deeper_nesting_is_skipped_without_overflowing_the_stack() {
+        // Far deeper than the stack allows: this aborted the process before the limit.
+        // Run on a thread with the default stack, as the worker threads have.
+        let uid = std::thread::spawn(|| parse_gmail_fetch(&nested(200_000)).unwrap().uid)
+            .join()
+            .expect("no stack overflow");
+        assert_eq!(uid, Some(1));
+    }
+
+    #[test]
+    fn a_skipped_list_leaves_the_other_attributes_readable() {
+        let mut line = b"* 1 FETCH (UID 7 BODYSTRUCTURE ".to_vec();
+        line.extend(std::iter::repeat_n(b'(', MAX_DEPTH + 1));
+        // Parentheses inside a string or a literal don't end the skipped list early.
+        line.extend_from_slice(b"\")(\" {2}\r\n))");
+        line.extend(std::iter::repeat_n(b')', MAX_DEPTH + 1));
+        line.extend_from_slice(b" X-GM-MSGID 9 X-GM-LABELS (Work))\r\n");
+        let f = parse_gmail_fetch(&line).unwrap();
+        assert_eq!((f.uid, f.msgid), (Some(7), Some(9)));
+        assert_eq!(f.labels, vec!["Work"]);
+        assert_eq!(f.has_attachment(), Some(false));
     }
 }
 
