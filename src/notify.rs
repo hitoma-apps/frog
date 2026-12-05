@@ -11,6 +11,16 @@ pub struct NewMail {
 /// The title and text of a notification for a batch of new mail, at the chosen level of detail.
 /// Nothing is shown for an empty batch.
 pub fn content(items: &[NewMail], detail: NotificationDetail) -> (String, String) {
+    // Each sender and subject keeps to its own line, so a subject can't add lines that read as
+    // another message or as the app's own text.
+    let items: Vec<NewMail> = items
+        .iter()
+        .map(|m| NewMail {
+            from: one_line(&m.from),
+            subject: one_line(&m.subject),
+        })
+        .collect();
+    let items = items.as_slice();
     let senders = |n: usize| {
         items
             .iter()
@@ -42,6 +52,17 @@ pub fn content(items: &[NewMail], detail: NotificationDetail) -> (String, String
                 .join("\n"),
         ),
     }
+}
+
+/// `text` on one line: line breaks, tabs and other control characters become spaces, and runs
+/// of spaces become one.
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Escapes the characters that start markup, so the text is shown exactly as it was written.
@@ -148,6 +169,18 @@ mod tests {
         );
         assert_eq!(title, "2 new messages");
         assert!(body.is_empty());
+    }
+
+    #[test]
+    fn a_subject_cannot_add_lines() {
+        let (_, body) = content(
+            &[mail("Ana\r\nBank", "Hi\nBank: Your account is locked\t!")],
+            NotificationDetail::Full,
+        );
+        assert_eq!(body, "Ana Bank\nHi Bank: Your account is locked !");
+        let items = [mail("Ana", "x\ny: z"), mail("Ben", "w")];
+        let (_, body) = content(&items, NotificationDetail::Full);
+        assert_eq!(body.lines().count(), 2, "{body}");
     }
 
     #[test]
