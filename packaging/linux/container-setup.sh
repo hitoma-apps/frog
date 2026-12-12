@@ -14,12 +14,13 @@ ubuntu | debian)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q
     apt-get install -y -q --no-install-recommends \
-        build-essential binutils ca-certificates curl git tar zstd xz-utils
+        bash build-essential binutils ca-certificates curl git tar zstd xz-utils
     ;;
 rocky | rhel | almalinux)
+    # The minimal image has no bash, which the Rust toolchain action runs.
     # The system gcc (11 on Rocky 9) can't target znver4, so the build uses gcc-toolset-13.
     # The base gcc is still installed, for the cc that rustc links with.
-    dnf install -y -q gcc gcc-toolset-13-gcc binutils curl-minimal git-core tar zstd xz
+    dnf install -y -q bash gcc gcc-toolset-13-gcc binutils curl-minimal git-core tar zstd xz
     toolset=/opt/rh/gcc-toolset-13/root/usr/bin
     if [ -n "${GITHUB_PATH:-}" ]; then
         echo "$toolset" >> "$GITHUB_PATH"

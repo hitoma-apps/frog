@@ -25,10 +25,14 @@ echo "Building $name with RUSTFLAGS='${RUSTFLAGS:-}' CFLAGS='${CFLAGS:-}'"
 ldd --version | head -n 1
 cc --version | head -n 1
 gcc --version | head -n 1
-cargo build --release --locked
+# Naming the target, even though it's this machine's, keeps RUSTFLAGS off build scripts and
+# proc macros. They run during the build, and the build machine may lack the CPU level (CI
+# runners often have no AVX-512, which v4 and znver4 use).
+triple=$(rustc -vV | sed -n 's/^host: //p')
+cargo build --release --locked --target "$triple"
 
 mkdir -p target/variants
-cp target/release/frog "target/variants/$name"
+cp "target/$triple/release/frog" "target/variants/$name"
 
 # The newest glibc symbol version the binary asks for.
 needs=$(objdump -T "target/variants/$name" | sed -n 's/.*GLIBC_\([0-9.]*\).*/\1/p' | sort -uV | tail -n 1)
