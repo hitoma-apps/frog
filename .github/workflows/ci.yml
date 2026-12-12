@@ -22,7 +22,7 @@ env:
 
 jobs:
   linux:
-    name: Linux build, lint and test
+    name: Linux lint and test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,31 +42,113 @@ jobs:
       - name: Test
         run: cargo test --locked --all-targets
 
+  # Release builds for each glibc floor and x86_64 CPU level, to compare them. Each one builds in a
+  # container of the oldest distribution it should run on, because a binary needs the glibc it was
+  # built against. The binaries aren't run here: the runners' CPUs may lack AVX-512 (v4, znver4).
+  linux-build:
+    name: Linux ${{ matrix.cpu.name }}, glibc ${{ matrix.glibc.version }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.glibc.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        glibc:
+          - { name: high, image: 'ubuntu:26.04', version: '2.43' }
+          - { name: medium, image: 'ubuntu:24.04', version: '2.39' }
+          - { name: low, image: 'rockylinux/rockylinux:9', version: '2.34' }
+        cpu:
+          - { name: x86_64-v1, target: x86-64 }
+          - { name: x86_64-v3, target: x86-64-v3 }
+          - { name: x86_64-v4, target: x86-64-v4 }
+          # What CachyOS builds its znver4 repository for (Zen 4 and Zen 5).
+          - { name: x86_64-znver4, target: znver4 }
+    env:
+      VARIANT: frog-linux-${{ matrix.cpu.name }}-glibc${{ matrix.glibc.version }}
+    steps:
+      # The bare images have no git, so this checks out through the GitHub API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the build tools
+        run: sh packaging/linux/container-setup.sh
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.glibc.name }}-${{ matrix.cpu.name }}
+
       - name: Release build
-        run: cargo build --release --locked
+        run: >-
+          sh packaging/linux/build-variant.sh
+          "${{ matrix.cpu.target }}" "$VARIANT" "${{ matrix.glibc.version }}"
 
       # Uploaded unzipped, so the binary keeps its executable bit. An unzipped artifact takes its
-      # file's name, so this one is called "frog".
-      - name: Upload the Linux binary
+      # file's name.
+      - name: Upload the binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: target/release/frog
+          path: target/variants/${{ env.VARIANT }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  # Scaffolding for Linux on ARM. It builds for the generic aarch64 level; add CPU levels (such
+  # as neoverse-n1) or glibc floors to the matrix as needed. Not wired into the AppImage or the
+  # release yet, and it doesn't fail the run while it's new.
+  linux-arm:
+    name: Linux aarch64 (${{ matrix.cpu.name }}), glibc ${{ matrix.glibc.version }}
+    runs-on: ubuntu-24.04-arm
+    container: ${{ matrix.glibc.image }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        glibc:
+          - { name: medium, image: 'ubuntu:24.04', version: '2.39' }
+        cpu:
+          - { name: generic, target: generic }
+    env:
+      VARIANT: frog-linux-aarch64-${{ matrix.cpu.name }}-glibc${{ matrix.glibc.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the build tools
+        run: sh packaging/linux/container-setup.sh
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: aarch64-${{ matrix.glibc.name }}-${{ matrix.cpu.name }}
+
+      - name: Release build
+        run: >-
+          sh packaging/linux/build-variant.sh
+          "${{ matrix.cpu.target }}" "$VARIANT" "${{ matrix.glibc.version }}"
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: target/variants/${{ env.VARIANT }}
           archive: false
           if-no-files-found: error
           retention-days: 14
 
   appimage:
-    name: AppImage (reuses the Linux build)
-    needs: linux
+    name: AppImage (reuses the x86_64-v1, glibc 2.43 build)
+    needs: linux-build
     runs-on: ubuntu-latest
+    env:
+      # The build the release ships today. Change both to package another one.
+      VARIANT: frog-linux-x86_64-v1-glibc2.43
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download the Linux binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: frog
-          path: target/release
+          name: ${{ env.VARIANT }}
+          path: target/variants
 
       - name: Get appimagetool
         env:
@@ -99,6 +181,8 @@ jobs:
           SKIP_BUILD: "1"
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
+          mkdir -p target/release
+          cp "target/variants/$VARIANT" target/release/frog
           chmod +x target/release/frog
           APPIMAGETOOL="$RUNNER_TEMP/appimagetool" sh packaging/appimage/build.sh
 
