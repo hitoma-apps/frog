@@ -48,7 +48,12 @@ jobs:
   linux-build:
     name: Linux ${{ matrix.cpu.name }}, glibc ${{ matrix.glibc.version }}
     runs-on: ubuntu-latest
-    container: ${{ matrix.glibc.image }}
+    container:
+      image: ${{ matrix.glibc.image }}
+      # The Rocky image doesn't set PATH, and without it a step that adds to PATH (as the Rust
+      # toolchain action does) replaces the whole of it.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +103,12 @@ jobs:
   linux-arm:
     name: Linux aarch64 (${{ matrix.cpu.name }}), glibc ${{ matrix.glibc.version }}
     runs-on: ubuntu-24.04-arm
-    container: ${{ matrix.glibc.image }}
+    container:
+      image: ${{ matrix.glibc.image }}
+      # The Rocky image doesn't set PATH, and without it a step that adds to PATH (as the Rust
+      # toolchain action does) replaces the whole of it.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     continue-on-error: true
     strategy:
       fail-fast: false

@@ -17,6 +17,11 @@ max_glibc=${3:-}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
+# Rocky 9's own gcc 11 can't target znver4; container-setup.sh installs gcc 13 there.
+if [ -d /opt/rh/gcc-toolset-13/root/usr/bin ]; then
+    export PATH="/opt/rh/gcc-toolset-13/root/usr/bin:$PATH"
+fi
+
 if [ "$cpu" != generic ]; then
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=$cpu"
     export CFLAGS="${CFLAGS:-} -march=$cpu"
